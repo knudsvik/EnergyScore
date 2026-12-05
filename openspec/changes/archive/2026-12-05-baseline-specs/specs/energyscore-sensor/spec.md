@@ -24,6 +24,10 @@ On every update the sensor SHALL read the current energy and price states, round
 - **WHEN** hourly usage is derived
 - **THEN** it is the difference between the last samples of consecutive hours (about :50 to :50), not between exact hour boundaries
 
+#### Scenario: Known issue - source states are overwritten
+- **WHEN** a sample is read
+- **THEN** the source entities' own state objects are replaced in place with rounded numeric values, which other consumers of those entities can see
+
 ### Requirement: Hourly energy usage
 Usage for an hour SHALL be the difference between the stored energy readings for that hour and the previous hour. An hour with no stored previous hour SHALL have no usage value.
 
@@ -93,6 +97,14 @@ The sensor SHALL expose a `quality` attribute equal to the lesser of the number 
 #### Scenario: 18 of 24 hours available
 - **WHEN** rolling hours is 24 and 18 hours have both price and usage
 - **THEN** quality is 0.75
+
+#### Scenario: Threshold lowers quality
+- **WHEN** a high energy threshold removes hours from the usage
+- **THEN** those hours do not count towards quality, so quality can drop to 0 even though prices exist
+
+#### Scenario: Hours without a usage value
+- **WHEN** an hour has no usage value, such as the first hour after setup or an hour after a discarded reading
+- **THEN** it does not count towards quality
 
 ### Requirement: Insufficient data state
 When quality is 0, or all stored energy readings are identical, the sensor SHALL report 100. The initial state before any update SHALL also be 100.

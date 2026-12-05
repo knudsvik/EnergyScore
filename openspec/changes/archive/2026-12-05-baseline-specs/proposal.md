@@ -22,5 +22,5 @@ EnergyScore has no written requirements. Its behavior lives only in `sensor.py`,
 
 ## Impact
 
-- Adds files under `openspec/` only. No source, test, dependency or release changes.
+- Adds files under `openspec/`, plus the generated OpenSpec slash commands and skills under `.claude/`. No source, test, dependency or release changes.
 - Source of truth used: `custom_components/energyscore/*.py`, `README.md`, and `tests/`.

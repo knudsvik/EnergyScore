@@ -24,6 +24,10 @@ On each update the sensor SHALL compute the energy used since the previous readi
 - **WHEN** only one reading exists and no previous reading can be restored
 - **THEN** the state is not changed
 
+#### Scenario: Known issue - source states are overwritten
+- **WHEN** the sensor reads the energy and price entities
+- **THEN** their own state objects are replaced in place with rounded numeric values, which other consumers of those entities can see
+
 ### Requirement: Meter reset handling
 When the new energy reading is lower than the previous reading, the energy used SHALL be taken as the new reading.
 
@@ -51,7 +55,7 @@ The sensor SHALL use the currency part of the price entity's unit when the price
 
 #### Scenario: Known issue - source entity without a unit
 - **WHEN** both entities are registered but the price or energy entity has no unit of measurement
-- **THEN** the unit lookup raises an error instead of returning no unit, so reading the unit fails
+- **THEN** the unit lookup raises an unhandled error instead of returning no unit, every time the unit is read for a state write and on every update, so the sensor cannot update or write its state
 
 ### Requirement: Unavailable or invalid sources
 When the energy or price entity is unavailable or unknown, the update SHALL be skipped. When a source state is non-numeric, the error SHALL be logged and the state left unchanged.
