@@ -58,15 +58,15 @@ The sensor SHALL expose a `quality` attribute equal to the number of hours with 
 - **THEN** quality is 0.5
 
 ### Requirement: Unavailable or invalid sources
-The sensor SHALL skip the update when the Cost, energy or price state is unavailable or unknown, and SHALL log an error and skip when a state is non-numeric. It SHALL also not change its state when no energy use can yet be computed or no price has been recorded.
+The sensor SHALL skip the update when the Cost, energy or price state is unavailable or unknown, or when the Cost sensor is not registered yet, and SHALL log an error and skip when a state is non-numeric. It SHALL also not change its state when no energy use can yet be computed or no price has been recorded.
 
 #### Scenario: Cost sensor unavailable
 - **WHEN** the Cost sensor is `unavailable`
 - **THEN** the savings state is unchanged
 
-#### Scenario: Known issue - Cost sensor not yet registered
+#### Scenario: Cost sensor not yet registered
 - **WHEN** the update runs before the Cost sensor is registered
-- **THEN** the update fails with an unhandled error instead of being skipped, and the state is unchanged
+- **THEN** the update is skipped with a log message, the state is unchanged, and no error is raised
 
 ### Requirement: Restore after restart
 On startup the sensor SHALL restore its state and attributes when the previous update was on the current date, and SHALL start at 0 otherwise. It SHALL restore a missing unit from the previous state.

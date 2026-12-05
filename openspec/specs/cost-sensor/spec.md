@@ -14,7 +14,7 @@ The sensor SHALL be named "<instance name> Cost", use the unique ID "<instance u
 - **THEN** a sensor named "Boiler Cost" exists
 
 ### Requirement: Incremental cost accumulation
-On each update the sensor SHALL compute the energy used since the previous reading and add the energy used multiplied by the current price to its state, rounded to two decimals. Source states SHALL be rounded to two decimals first.
+On each update the sensor SHALL compute the energy used since the previous reading and add the energy used multiplied by the current price to its state, rounded to two decimals. Source states SHALL be rounded to two decimals first. The sensor SHALL NOT change the states of the energy or price entities.
 
 #### Scenario: Consumption between two updates
 - **WHEN** the energy reading rises by 0.5 kWh and the current price is 2.00
@@ -24,9 +24,9 @@ On each update the sensor SHALL compute the energy used since the previous readi
 - **WHEN** only one reading exists and no previous reading can be restored
 - **THEN** the state is not changed
 
-#### Scenario: Known issue - source states are overwritten
+#### Scenario: Source states left untouched
 - **WHEN** the sensor reads the energy and price entities
-- **THEN** their own state objects are replaced in place with rounded numeric values, which other consumers of those entities can see
+- **THEN** they keep the states they published, with no extra state change recorded for them
 
 ### Requirement: Meter reset handling
 When the new energy reading is lower than the previous reading, the energy used SHALL be taken as the new reading.
@@ -43,7 +43,7 @@ When the previous and new readings fall on different calendar dates, or the stat
 - **THEN** the state becomes the cost of that increment only
 
 ### Requirement: Unit of measurement
-The sensor SHALL use the currency part of the price entity's unit when the price unit has the form "<currency>/<unit>" and the unit matches the energy entity's unit, and both source entities are registered. When the entities are not registered or the units do not match, it SHALL have no unit and log the reason.
+The sensor SHALL use the currency part of the price entity's unit when the price unit has the form "<currency>/<unit>" and the unit matches the energy entity's unit, and both source entities are registered. Otherwise it SHALL have no unit and log the reason, and the sensor SHALL keep updating normally.
 
 #### Scenario: EUR per kWh price
 - **WHEN** the price unit is `EUR/kWh` and the energy unit is `kWh`
@@ -53,9 +53,9 @@ The sensor SHALL use the currency part of the price entity's unit when the price
 - **WHEN** the price unit is `EUR/MWh` and the energy unit is `kWh`
 - **THEN** the cost sensor has no unit
 
-#### Scenario: Known issue - source entity without a unit
+#### Scenario: Source entity without a unit
 - **WHEN** both entities are registered but the price or energy entity has no unit of measurement
-- **THEN** the unit lookup raises an unhandled error instead of returning no unit, every time the unit is read for a state write and on every update, so the sensor cannot update or write its state
+- **THEN** the cost sensor has no unit, the reason is logged, and the sensor still updates and writes its state
 
 ### Requirement: Unavailable or invalid sources
 When the energy or price entity is unavailable or unknown, the update SHALL be skipped. When a source state is non-numeric, the error SHALL be logged and the state left unchanged.

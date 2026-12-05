@@ -973,3 +973,136 @@ async def test_uom(hass: HomeAssistant, caplog, uom: str) -> None:
         )
         assert state_cost.attributes.get("unit_of_measurement") == None
         assert state_save.attributes.get("unit_of_measurement") == None
+
+
+async def test_source_states_untouched(hass: HomeAssistant) -> None:
+    """The sensors must not change the states of the energy and price entities"""
+
+    assert await async_setup_component(hass, "sensor", VALID_CONFIG)
+    await hass.async_block_till_done()
+
+    hass.states.async_set("sensor.energy", "2300.887")
+    hass.states.async_set("sensor.electricity_price", "0.123")
+    async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
+    await hass.async_block_till_done()
+
+    assert hass.states.get("sensor.energy").state == "2300.887"
+    assert hass.states.get("sensor.electricity_price").state == "0.123"
+
+
+async def test_failed_update_keeps_history(hass: HomeAssistant, caplog) -> None:
+    """A failing update must not discard the stored prices and energy readings"""
+
+    initial_datetime = dt.parse_datetime("2022-09-18 19:08:44-07:00")
+
+    with freeze_time(initial_datetime) as frozen_datetime:
+        assert await async_setup_component(hass, "sensor", VALID_CONFIG)
+        await hass.async_block_till_done()
+
+        async def update(hour: int) -> None:
+            hass.states.async_set("sensor.energy", TEST_PARAMS[hour]["energy"])
+            hass.states.async_set(
+                "sensor.electricity_price", TEST_PARAMS[hour]["price"]
+            )
+            async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
+            await hass.async_block_till_done()
+            frozen_datetime.tick(delta=datetime.timedelta(hours=1))
+
+        for hour in range(0, 4):
+            await update(hour)
+        state = hass.states.get("sensor.my_mock_es_energyscore")
+        history = set(state.attributes[PRICES])
+        assert len(history) == 4
+
+        # Fail while processing the fifth hour
+        with patch(
+            "custom_components.energyscore.sensor.normalise_price",
+            side_effect=RuntimeError("test failure"),
+        ):
+            await update(4)
+        assert "Could not process the updated data" in caplog.text
+        state = hass.states.get("sensor.my_mock_es_energyscore")
+        assert history <= set(state.attributes[PRICES])
+        assert history <= set(state.attributes[ENERGY])
+
+        # The next update continues from the stored history
+        await update(5)
+        state = hass.states.get("sensor.my_mock_es_energyscore")
+        assert len(state.attributes[PRICES]) == 6
+        assert history <= set(state.attributes[PRICES])
+
+
+async def test_zero_total_usage(hass: HomeAssistant, caplog) -> None:
+    """A meter that reset to zero and stays idle is insufficient data, not an error"""
+
+    initial_datetime = dt.parse_datetime("2022-09-18 19:08:44-07:00")
+
+    with freeze_time(initial_datetime) as frozen_datetime:
+        assert await async_setup_component(hass, "sensor", VALID_CONFIG)
+        await hass.async_block_till_done()
+
+        for energy in [5.0, 0.0, 0.0]:
+            hass.states.async_set(
+                "sensor.energy", energy, attributes={"state_class": "total_increasing"}
+            )
+            hass.states.async_set("sensor.electricity_price", 0.5)
+            async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
+            await hass.async_block_till_done()
+            frozen_datetime.tick(delta=datetime.timedelta(hours=1))
+
+        state = hass.states.get("sensor.my_mock_es_energyscore")
+        assert state.state == "100"
+        assert "Could not process the updated data" not in caplog.text
+        assert "division" not in caplog.text
+
+
+async def test_uom_source_without_unit(hass: HomeAssistant, caplog) -> None:
+    """Cost sensor has no unit, but keeps working, when the sources have no unit"""
+
+    entity_reg = er.async_get(hass)
+    for entity in ["electricity_price", "energy"]:
+        entity_reg.async_get_or_create(
+            "sensor", "test", entity, suggested_object_id=entity
+        )
+
+    hass.states.async_set("sensor.electricity_price", 1.22)
+    hass.states.async_set("sensor.energy", 2.22)
+    await hass.async_block_till_done()
+    assert await async_setup_component(hass, "sensor", VALID_CONFIG)
+    await hass.async_block_till_done()
+
+    async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
+    await hass.async_block_till_done()
+    hass.states.async_set("sensor.energy", 3.22)
+    async_fire_time_changed(hass, dt.now() + 2 * SCAN_INTERVAL)
+    await hass.async_block_till_done()
+
+    state = hass.states.get("sensor.my_mock_es_cost")
+    assert state.state == "1.22"
+    assert state.attributes.get("unit_of_measurement") is None
+    assert (
+        "Cannot provide unit of measurement for My Mock ES Cost since the units of measurement for price (None) and energy (None) sensors do not match"
+        in caplog.text
+    )
+    assert "NoneType" not in caplog.text
+
+
+async def test_savings_cost_sensor_not_registered(hass: HomeAssistant, caplog) -> None:
+    """Savings skips its update when the cost sensor is not registered yet"""
+
+    assert await async_setup_component(hass, "sensor", VALID_CONFIG)
+    await hass.async_block_till_done()
+
+    with patch.object(er.EntityRegistry, "async_get_entity_id", return_value=None):
+        hass.states.async_set("sensor.energy", 2.22)
+        hass.states.async_set("sensor.electricity_price", 1.22)
+        async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
+        await hass.async_block_till_done()
+
+    assert (
+        "My Mock ES Potential Savings - Potential data cannot be updated, the cost sensor is not registered yet"
+        in caplog.text
+    )
+    state = hass.states.get("sensor.my_mock_es_potential_savings")
+    assert state.state == "unknown"
+    assert not [record for record in caplog.records if record.levelname == "ERROR"]

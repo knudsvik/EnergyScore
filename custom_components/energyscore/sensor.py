@@ -104,6 +104,25 @@ async def async_setup_platform(
     async_add_entities(sensors, update_before_add=False)
 
 
+DATETIME_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
+
+
+def parse_datetime_keys(data: dict) -> dict:
+    """Parses string keys to datetimes, keeping keys that already are datetimes"""
+    return {
+        (dt.parse_datetime(key) if isinstance(key, str) else key): value
+        for key, value in data.items()
+    }
+
+
+def format_datetime_keys(data: dict) -> dict:
+    """Formats datetime keys to strings, keeping keys that already are strings"""
+    return {
+        (key if isinstance(key, str) else key.strftime(DATETIME_FORMAT)): value
+        for key, value in data.items()
+    }
+
+
 def normalise_price(price_dict) -> dict:
     """Normalises price dict"""
     if price_dict == {}:
@@ -170,6 +189,8 @@ class EnergyScore(SensorEntity, RestoreEntity):
 
         self._energy = None
         self._energy_entity = config[CONF_ENERGY_ENTITY]
+        self._energy_value = None
+        self._price_value = None
         self.hass = hass  # TODO: needed?
         self._name = f"{config[CONF_NAME]} EnergyScore"
         self._norm_energy = np.array(None)
@@ -234,18 +255,14 @@ class EnergyScore(SensorEntity, RestoreEntity):
 
         # Parse datetimes from strings
         for i in [ENERGY, PRICES]:
-            self.attr[i] = {
-                dt.parse_datetime(key): value
-                for key, value in self.attr[i].items()
-                if isinstance(key, str)
-            }
+            self.attr[i] = parse_datetime_keys(self.attr[i])
 
         # Add new data, need to check declining energy first
         previous = now - datetime.timedelta(hours=1)
         if (
             previous in self.attr[ENERGY]
             and self.attr[ENERGY][previous] is not None
-            and self._energy.state < self.attr[ENERGY][previous]
+            and self._energy_value < self.attr[ENERGY][previous]
         ):
             _state_class = self._energy.attributes.get("state_class")
             _last_reset = self._energy.attributes.get("last_reset")
@@ -258,7 +275,7 @@ class EnergyScore(SensorEntity, RestoreEntity):
             if _state_class == "total_increasing" or (
                 _state_class == "total" and _last_reset is not None
             ):
-                self.attr[ENERGY][now] = self._energy.state
+                self.attr[ENERGY][now] = self._energy_value
             else:
                 if _state_class == "total":
                     _warn_text = """, but there is no last_reset attribute to confirm that the sensor is expected to decline the value."""
@@ -272,8 +289,8 @@ class EnergyScore(SensorEntity, RestoreEntity):
                 )
                 self.attr[ENERGY][now] = None
         else:
-            self.attr[ENERGY][now] = self._energy.state
-        self.attr[PRICES][now] = self._price.state
+            self.attr[ENERGY][now] = self._energy_value
+        self.attr[PRICES][now] = self._price_value
 
         # Calculate energy data per hour from total:
         _energy_usage = calculate_hourly_energy_usage(self.attr[ENERGY])
@@ -301,7 +318,11 @@ class EnergyScore(SensorEntity, RestoreEntity):
         q = min(len(self.attr[PRICES]), len(_energy_usage)) / self._rolling_hours
         self.attr[QUALITY] = round(q, 2)
         _LOGGER.debug("%s - Quality: %s", self._name, self.attr[QUALITY])
-        if self.attr[QUALITY] == 0 or len(set(self.attr[ENERGY].values())) == 1:
+        if (
+            self.attr[QUALITY] == 0
+            or len(set(self.attr[ENERGY].values())) == 1
+            or sum(_energy_usage.values()) == 0
+        ):
             _LOGGER.debug(
                 "%s - Not able to calculate energy use in the last %s hours",
                 self._name,
@@ -343,8 +364,9 @@ class EnergyScore(SensorEntity, RestoreEntity):
             if not self._price or not self._energy:
                 return
 
-            self._price.state = round(float(self._price.state), 2)
-            self._energy.state = round(float(self._energy.state), 2)
+            # Round into local values, the shared state objects are left untouched
+            self._price_value = round(float(self._price.state), 2)
+            self._energy_value = round(float(self._energy.state), 2)
 
         except ValueError:
             _LOGGER.exception("%s - Possibly non-numeric source state", self._name)
@@ -360,16 +382,11 @@ class EnergyScore(SensorEntity, RestoreEntity):
                 )
             else:
                 self.attr[LAST_UPDATED] = dt.now()
-
-                # Datatimes needs to be converted to strings in state attributes
-                self.attr[PRICES] = {
-                    key.strftime("%Y-%m-%dT%H:%M:%S%z"): val
-                    for key, val in self.attr[PRICES].items()
-                }
-                self.attr[ENERGY] = {
-                    key.strftime("%Y-%m-%dT%H:%M:%S%z"): val
-                    for key, val in self.attr[ENERGY].items()
-                }
+            finally:
+                # Datetimes need to be converted to strings in state attributes. This
+                # is also done after a failed update, so the history is kept.
+                self.attr[PRICES] = format_datetime_keys(self.attr[PRICES])
+                self.attr[ENERGY] = format_datetime_keys(self.attr[ENERGY])
 
 
 class Cost(SensorEntity, RestoreEntity):
@@ -389,8 +406,10 @@ class Cost(SensorEntity, RestoreEntity):
         self.config = config
         self.energy = None
         self.energy_usage = None
+        self.energy_value = None
         self.hass = hass
         self.price = None
+        self.price_value = None
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -428,7 +447,11 @@ class Cost(SensorEntity, RestoreEntity):
         ) and entity_reg.async_is_registered(self._energy_entity):
             price_uom = get_unit_of_measurement(self.hass, self._price_entity)
             energy_uom = get_unit_of_measurement(self.hass, self._energy_entity)
-            if "/" in price_uom and price_uom.split("/")[1] == energy_uom:
+            if (
+                price_uom is not None
+                and "/" in price_uom
+                and price_uom.split("/")[1] == energy_uom
+            ):
                 self._attr_unit_of_measurement = price_uom.split("/")[0]
             else:
                 _LOGGER.info(
@@ -478,14 +501,10 @@ class Cost(SensorEntity, RestoreEntity):
         now = dt.now()
 
         # Parse datetimes from strings
-        self.attr[LAST_ENERGY] = {
-            dt.parse_datetime(key): value
-            for key, value in self.attr[LAST_ENERGY].items()
-            if isinstance(key, str)
-        }
+        self.attr[LAST_ENERGY] = parse_datetime_keys(self.attr[LAST_ENERGY])
 
         # Add current energy
-        self.attr[LAST_ENERGY][now] = self.energy.state
+        self.attr[LAST_ENERGY][now] = self.energy_value
         _LOGGER.debug(
             "Cost calc for %s - Last energy: %s", self.name, self.attr[LAST_ENERGY]
         )
@@ -499,7 +518,7 @@ class Cost(SensorEntity, RestoreEntity):
         if self.energy_usage is None:
             return
 
-        cost = self.price.state * self.energy_usage
+        cost = self.price_value * self.energy_usage
 
         # Check new date
         if (
@@ -540,8 +559,9 @@ class Cost(SensorEntity, RestoreEntity):
             if not self.price or not self.energy:
                 return
 
-            self.price.state = round(float(self.price.state), 2)
-            self.energy.state = round(float(self.energy.state), 2)
+            # Round into local values, the shared state objects are left untouched
+            self.price_value = round(float(self.price.state), 2)
+            self.energy_value = round(float(self.energy.state), 2)
 
         except ValueError:
             _LOGGER.exception("%s - Possibly non-numeric source state", self._name)
@@ -669,11 +689,7 @@ class PotentialSavings(SensorEntity, RestoreEntity):
         # Parse datetimes from strings
         for i in [LAST_ENERGY, PRICES]:
             if self.attr[i] is not None:
-                self.attr[i] = {
-                    dt.parse_datetime(key): value
-                    for key, value in self.attr[i].items()
-                    if isinstance(key, str)
-                }
+                self.attr[i] = parse_datetime_keys(self.attr[i])
 
         # Reset cost if last update was another day
         last_cost = self.cost.attributes.get("last_updated")
@@ -754,6 +770,12 @@ class PotentialSavings(SensorEntity, RestoreEntity):
             self.cost_entity = entity_reg.async_get_entity_id(
                 "sensor", DOMAIN, self.cost_uid
             )
+            if self.cost_entity is None:
+                _LOGGER.info(
+                    "%s - Potential data cannot be updated, the cost sensor is not registered yet",
+                    self.name,
+                )
+                return
             self._attr_unit_of_measurement = get_unit_of_measurement(
                 self.hass, self.cost_entity
             )
