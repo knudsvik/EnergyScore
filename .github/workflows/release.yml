@@ -1,0 +1,41 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Attach release zip
+    runs-on: "ubuntu-latest"
+    steps:
+      - uses: "actions/checkout@v4"
+
+      - name: Set the manifest version from the release tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          version = os.environ["TAG"].removeprefix("v")
+          path = pathlib.Path("custom_components/energyscore/manifest.json")
+          manifest = json.loads(path.read_text())
+          manifest["version"] = version
+          path.write_text(json.dumps(manifest, indent=2) + "\n")
+          print("manifest version set to", version)
+          PY
+
+      - name: Zip the integration
+        run: |
+          cd custom_components/energyscore
+          zip -r ../../energyscore.zip . -x "__pycache__/*" "*.pyc"
+
+      - name: Upload the zip to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" energyscore.zip --clobber
