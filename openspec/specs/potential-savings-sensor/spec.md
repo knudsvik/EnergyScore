@@ -42,10 +42,6 @@ The state SHALL be the Cost sensor's current value minus `minimum_cost`, rounded
 - **WHEN** the Cost sensor was last updated on an earlier date
 - **THEN** its value is treated as 0
 
-#### Scenario: Known issue - overwrites the Cost sensor's visible state
-- **WHEN** the Cost sensor was last updated on an earlier date
-- **THEN** the Cost sensor's own state object is also set to 0 until the Cost sensor next updates, and the source states are replaced with their numeric values
-
 #### Scenario: Known issue - minimum limited to observed hours
 - **WHEN** only some hours of today have been observed
 - **THEN** the minimum price is taken from those hours, not from the whole day's price curve

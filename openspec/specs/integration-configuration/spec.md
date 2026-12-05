@@ -13,9 +13,9 @@ Each configured instance SHALL provide three sensors: EnergyScore, Cost and Pote
 - **WHEN** an instance is configured
 - **THEN** the EnergyScore, Cost and Potential Savings sensors are added
 
-#### Scenario: Known issue - device name varies
+#### Scenario: Shared device name
 - **WHEN** the three sensors register under the shared device
-- **THEN** the device is named either "<name>" or "<name> EnergyScore", depending on which sensor registers first
+- **THEN** the device is named after the instance name, whichever sensor registers first
 
 ### Requirement: Polling cadence
 All sensors SHALL be refreshed every 10 minutes.

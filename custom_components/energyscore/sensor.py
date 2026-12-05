@@ -166,6 +166,7 @@ class EnergyScore(SensorEntity, RestoreEntity):
     def __init__(self, hass, config, energy_treshold, rolling_hours):
         self._attr_icon: str = ICON
         self._attr_unique_id = config.get(CONF_UNIQUE_ID)
+        self._device_name = config[CONF_NAME]
 
         self._energy = None
         self._energy_entity = config[CONF_ENERGY_ENTITY]
@@ -192,7 +193,7 @@ class EnergyScore(SensorEntity, RestoreEntity):
         """Return the device info accosiated with the entity"""
         return DeviceInfo(
             identifiers={(DOMAIN, self._attr_unique_id)},
-            name=self.name,
+            name=self._device_name,
             manufacturer=DOMAIN,
         )
 
@@ -583,9 +584,12 @@ class PotentialSavings(SensorEntity, RestoreEntity):
         self.cost_uid = f"{config.get(CONF_UNIQUE_ID)}_cost"
         self.cost = None
         self.cost_entity = None
+        self.cost_value = None
         self.energy = None
         self.energy_entity = config[CONF_ENERGY_ENTITY]
+        self.energy_value = None
         self.price = None
+        self.price_value = None
         self.price_entity = config[CONF_PRICE_ENTITY]
         self.score_uid = config.get(CONF_UNIQUE_ID)
 
@@ -674,13 +678,13 @@ class PotentialSavings(SensorEntity, RestoreEntity):
         # Reset cost if last update was another day
         last_cost = self.cost.attributes.get("last_updated")
         if last_cost is not None and last_cost.date() != now.date():
-            self.cost.state = 0
+            self.cost_value = 0
             _LOGGER.debug("%s - Updated cost to 0", self._name)
 
         # Find current day prices
         self.attr[PRICES][
             now.replace(minute=0, second=0, microsecond=0)
-        ] = self.price.state
+        ] = self.price_value
         self.attr[PRICES] = {
             time: value
             for (time, value) in self.attr[PRICES].items()
@@ -688,7 +692,7 @@ class PotentialSavings(SensorEntity, RestoreEntity):
         }
 
         # Calculate energy usage
-        self.attr[LAST_ENERGY][now] = self.energy.state
+        self.attr[LAST_ENERGY][now] = self.energy_value
         energy_usage = calculate_energy_usage(self.attr[LAST_ENERGY])
         _LOGGER.debug("%s - Energy usage: %s", self._name, energy_usage)
         if energy_usage is None or len(self.attr[PRICES]) == 0:
@@ -724,8 +728,8 @@ class PotentialSavings(SensorEntity, RestoreEntity):
 
         # Compare min and actual cost to get potential
         self._state = (
-            round(self.cost.state - self.attr[COST_MIN], 2)
-            if not self.cost.state - self.attr[COST_MIN] < 0
+            round(self.cost_value - self.attr[COST_MIN], 2)
+            if not self.cost_value - self.attr[COST_MIN] < 0
             else 0
         )
         _LOGGER.debug("%s - Potential Savings: %s", self._name, self._state)
@@ -768,12 +772,16 @@ class PotentialSavings(SensorEntity, RestoreEntity):
                         sensor.entity_id,
                     )
                     return
-                sensor.state = float(sensor.state)
+
+            # Convert to numbers without touching the shared state objects
+            self.cost_value = float(self.cost.state)
+            self.energy_value = float(self.energy.state)
+            self.price_value = float(self.price.state)
 
             _LOGGER.debug(
                 "The cost used in savings for %s is: %s, and is last updated: %s",
                 self._name,
-                self.cost.state,
+                self.cost_value,
                 self.cost.attributes.get("last_updated"),
             )
 
