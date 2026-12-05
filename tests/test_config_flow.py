@@ -33,7 +33,8 @@ async def test_flow_user_init(hass):
         "step_id": "user",
         "type": "form",
     }
-    assert expected == result
+    # Newer Home Assistant versions add a preview key, older ones do not
+    assert expected == {k: v for k, v in result.items() if k != "preview"}
 
 
 async def test_flow_creates_config_entry(hass):

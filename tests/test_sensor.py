@@ -5,6 +5,7 @@ Neat testing in groups: https://github.com/home-assistant/core/blob/dev/tests/co
 
 import copy
 import datetime
+from unittest.mock import PropertyMock, patch
 import pytest
 
 from freezegun import freeze_time
@@ -13,15 +14,11 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, State
 import homeassistant.helpers.entity_registry as er
 from homeassistant.helpers.entity import get_unit_of_measurement
-from homeassistant.helpers.restore_state import (
-    DATA_RESTORE_STATE_TASK,
-    RestoreStateData,
-    StoredState,
-)
 from homeassistant.setup import async_setup_component
 from homeassistant.util import dt
 from pytest_homeassistant_custom_component.common import (
     async_fire_time_changed,
+    mock_restore_cache,
 )
 
 from custom_components.energyscore import config_flow
@@ -30,6 +27,7 @@ from custom_components.energyscore.sensor import (
     SCAN_INTERVAL,
     normalise_energy,
     normalise_price,
+    Cost,
 )
 
 from .const import (
@@ -41,6 +39,18 @@ from .const import (
     VALID_CONFIG_2,
     TEST_PARAMS,
 )
+
+
+@pytest.fixture
+def cost_state():
+    """Control the value that the Cost sensor reports.
+
+    The Cost entity writes its own state on every update, so a test cannot set
+    sensor.<name>_cost directly. Set `cost_state.return_value` instead.
+    """
+    with patch.object(Cost, "state", new_callable=PropertyMock) as mock:
+        mock.return_value = None
+        yield mock
 
 
 async def test_new_config(hass: HomeAssistant, caplog) -> None:
@@ -135,7 +145,7 @@ async def test_unique_id(hass: HomeAssistant, caplog) -> None:
     assert await async_setup_component(hass, "sensor", CONFIG)
     await hass.async_block_till_done()
 
-    assert "required key not provided @ data['unique_id']" in caplog.text
+    assert "required key 'unique_id' not provided" in caplog.text
 
 
 def test_normalisation() -> None:
@@ -235,7 +245,7 @@ async def test_update_cost_sensor(hass: HomeAssistant) -> None:
             frozen_datetime.tick(delta=datetime.timedelta(hours=1))
 
 
-async def test_update_savings_sensor(hass: HomeAssistant) -> None:
+async def test_update_savings_sensor(hass: HomeAssistant, cost_state) -> None:
     """Test the update of potential savings sensor by moving time"""
 
     initial_datetime = dt.parse_datetime("2022-09-18 19:08:44-07:00")
@@ -266,7 +276,7 @@ async def test_update_savings_sensor(hass: HomeAssistant) -> None:
             hass.states.async_set(
                 "sensor.electricity_price", TEST_PARAMS[hour]["price"]
             )
-            hass.states.async_set("sensor.my_mock_es_cost", COST[hour])
+            cost_state.return_value = COST[hour]
             async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
             await hass.async_block_till_done()
             state = hass.states.get("sensor.my_mock_es_potential_savings")
@@ -282,7 +292,7 @@ async def test_update_savings_sensor(hass: HomeAssistant) -> None:
             hass.states.async_set(
                 "sensor.electricity_price", TEST_PARAMS[hour + 23]["price"]
             )
-            hass.states.async_set("sensor.my_mock_es_cost", COST[hour])
+            cost_state.return_value = COST[hour]
             async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
             await hass.async_block_till_done()
             state = hass.states.get("sensor.my_mock_es_potential_savings")
@@ -294,43 +304,56 @@ async def test_update_savings_sensor(hass: HomeAssistant) -> None:
 
 
 async def test_update_savings_sensor_cost_midnight(hass: HomeAssistant, caplog) -> None:
-    """Test the update of potential savings where cost is not updated first"""
+    """Test the update of potential savings when the cost is not updated after midnight"""
 
     initial_datetime = dt.parse_datetime("2022-09-18 23:18:44-07:00")
 
-    # The savings should reset after midnight
+    # The cost sensor updates before the savings sensor and is therefore picked up
+    # at once. By hand (price 0.4 until 23:48, then 0.1; cost 0.32, 0.72, 0.72, 0.82):
+    # 23:38 energy today 1.0 -> 0.72 - 0.4 * 1.0 = 0.32
+    # 23:48 no new energy      -> 0.72 - 0.4 * 1.0 = 0.32
+    # 23:58 energy today 2.0   -> 0.82 - 0.1 * 2.0 = 0.62
     RESULT = [
-        "unknown",  # 23:18 - No energy usage
-        "unknown",  # 23:28 - First cost calc, but not picked up by potential yet
-        "unknown",  # 23:38 - Cost picked up first time for potential - but no energy calc yet
-        0.72,  # 23:48 - First time the potential can be calculated
+        "unknown",  # 23:18 - No energy usage and no cost yet
+        "unknown",  # 23:28 - First cost calc, but no energy usage for potential yet
+        0.32,  # 23:38 - First time the potential can be calculated
+        0.32,  # 23:48
         0.62,  # 23:58
         0,  # 00:08 - Cost from previous day is used in potential - Should be emitted
     ]
 
-    with freeze_time(initial_datetime) as frozen_datetime:
-        assert await async_setup_component(hass, "sensor", VALID_CONFIG)
-        await hass.async_block_till_done()
+    cost_updates = {"skip": False}
+    original_cost_update = Cost.async_update
 
-        for update in range(0, 6):
-            print(f"- - - - - UPDATE: {update}")
-            print(f"- - - - - DATETIME: {dt.now()}")
-            hass.states.async_set("sensor.energy", TEST_PARAMS[update]["energy"])
-            if update < 4:
-                price = TEST_PARAMS[0]["price"]
-            else:
-                price = TEST_PARAMS[1]["price"]
-            hass.states.async_set("sensor.electricity_price", price)
-            async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
+    async def cost_update(self):
+        """Let the cost sensor skip its update, as if it had not run yet"""
+        if not cost_updates["skip"]:
+            await original_cost_update(self)
+
+    with patch.object(Cost, "async_update", cost_update):
+        with freeze_time(initial_datetime) as frozen_datetime:
+            assert await async_setup_component(hass, "sensor", VALID_CONFIG)
             await hass.async_block_till_done()
 
-            state = hass.states.get("sensor.my_mock_es_potential_savings")
-            assert state.state == str(RESULT[update])
-            frozen_datetime.tick(delta=datetime.timedelta(minutes=10))
-        assert "My Mock ES Potential Savings - Updated cost to 0" in caplog.text
+            for update in range(0, 6):
+                # The cost sensor does not update after midnight
+                cost_updates["skip"] = update == 5
+                hass.states.async_set("sensor.energy", TEST_PARAMS[update]["energy"])
+                if update < 4:
+                    price = TEST_PARAMS[0]["price"]
+                else:
+                    price = TEST_PARAMS[1]["price"]
+                hass.states.async_set("sensor.electricity_price", price)
+                async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
+                await hass.async_block_till_done()
+
+                state = hass.states.get("sensor.my_mock_es_potential_savings")
+                assert state.state == str(RESULT[update])
+                frozen_datetime.tick(delta=datetime.timedelta(minutes=10))
+            assert "My Mock ES Potential Savings - Updated cost to 0" in caplog.text
 
 
-async def test_unavailable_sources(hass: HomeAssistant, caplog) -> None:
+async def test_unavailable_sources(hass: HomeAssistant, caplog, cost_state) -> None:
     """Testing unavailable or unknown price or energy sensors"""
     assert await async_setup_component(hass, "sensor", VALID_CONFIG)
     await hass.async_block_till_done()
@@ -338,7 +361,7 @@ async def test_unavailable_sources(hass: HomeAssistant, caplog) -> None:
     for state in [STATE_UNAVAILABLE, STATE_UNKNOWN]:
         hass.states.async_set("sensor.energy", 24321.4)
         hass.states.async_set("sensor.electricity_price", state)
-        hass.states.async_set("sensor.my_mock_es_cost", 23.2)
+        cost_state.return_value = 23.2
         async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
         await hass.async_block_till_done()
         assert f"My Mock ES EnergyScore - Price data is {state}" in caplog.text
@@ -347,7 +370,7 @@ async def test_unavailable_sources(hass: HomeAssistant, caplog) -> None:
 
         hass.states.async_set("sensor.energy", state)
         hass.states.async_set("sensor.electricity_price", 0.42)
-        hass.states.async_set("sensor.my_mock_es_cost", 23.2)
+        cost_state.return_value = 23.2
         async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
         await hass.async_block_till_done()
         assert f"My Mock ES EnergyScore - Energy data is {state}" in caplog.text
@@ -356,13 +379,13 @@ async def test_unavailable_sources(hass: HomeAssistant, caplog) -> None:
 
         hass.states.async_set("sensor.energy", 24321.4)
         hass.states.async_set("sensor.electricity_price", 0.42)
-        hass.states.async_set("sensor.my_mock_es_cost", state)
+        cost_state.return_value = state
         async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
         await hass.async_block_till_done()
         assert f"Potential data cannot be updated, state is {state}" in caplog.text
 
 
-async def test_all_sources_unavailable(hass: HomeAssistant, caplog) -> None:
+async def test_all_sources_unavailable(hass: HomeAssistant, caplog, cost_state) -> None:
     """Testing if both sources are unavailable or unknown (new caplog)"""
     assert await async_setup_component(hass, "sensor", VALID_CONFIG)
     await hass.async_block_till_done()
@@ -370,7 +393,7 @@ async def test_all_sources_unavailable(hass: HomeAssistant, caplog) -> None:
     for state in [STATE_UNAVAILABLE, STATE_UNKNOWN]:
         hass.states.async_set("sensor.energy", state)
         hass.states.async_set("sensor.electricity_price", state)
-        hass.states.async_set("sensor.my_mock_es_cost", state)
+        cost_state.return_value = state
         async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
         await hass.async_block_till_done()
         assert f"My Mock ES EnergyScore - Energy data is {state}" in caplog.text
@@ -392,13 +415,13 @@ async def test_no_sources(hass: HomeAssistant, caplog) -> None:
     assert f"My Mock ES Cost - Could not fetch price and energy data" in caplog.text
 
 
-async def test_non_numeric_source_state(hass: HomeAssistant, caplog) -> None:
+async def test_non_numeric_source_state(hass: HomeAssistant, caplog, cost_state) -> None:
     """Testing to catch non-numeric excpetion"""
     assert await async_setup_component(hass, "sensor", VALID_CONFIG)
     await hass.async_block_till_done()
     hass.states.async_set("sensor.energy", 123.4)
     hass.states.async_set("sensor.electricity_price", "text")
-    hass.states.async_set("sensor.my_mock_es_cost", 12.2)
+    cost_state.return_value = 12.2
     await hass.async_block_till_done()
     async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
     await hass.async_block_till_done()
@@ -410,31 +433,25 @@ async def test_restore_energyscore(hass: HomeAssistant, caplog) -> None:
     """Testing restoring EnergyScore sensor state and attributes
     Inspired by code in core/tests/helpers/test_restore_state.py
     """
-    stored_state = StoredState(
-        State(
-            "sensor.my_mock_es_energyscore",
-            "38",  # HA restores states as strings
-            attributes={
-                "energy_entity": "sensor.restored_energy",
-                "price_entity": "sensor.restored_price",
-                "quality": 0.12,
-                "total_energy": {"2022-09-18T13:00:00-0700": 122.39},
-                "price": {"2022-09-18T13:00:00-0700": 0.99},
-                "icon": "mdi:home-assistant",
-                "friendly_name": "New fancy name",
-                "last_updated": "2020-12-01T20:50:53.131803+01:00",
-            },
-        ),
-        None,
-        dt.now(),
+    mock_restore_cache(
+        hass,
+        [
+            State(
+                "sensor.my_mock_es_energyscore",
+                "38",  # HA restores states as strings
+                attributes={
+                    "energy_entity": "sensor.restored_energy",
+                    "price_entity": "sensor.restored_price",
+                    "quality": 0.12,
+                    "total_energy": {"2022-09-18T13:00:00-0700": 122.39},
+                    "price": {"2022-09-18T13:00:00-0700": 0.99},
+                    "icon": "mdi:home-assistant",
+                    "friendly_name": "New fancy name",
+                    "last_updated": "2020-12-01T20:50:53.131803+01:00",
+                },
+            )
+        ],
     )
-
-    data = await RestoreStateData.async_get_instance(hass)
-    await hass.async_block_till_done()
-    await data.store.async_save([stored_state.as_dict()])
-
-    # Emulate a fresh load
-    hass.data.pop(DATA_RESTORE_STATE_TASK)
 
     assert await async_setup_component(hass, "sensor", VALID_CONFIG)
     await hass.async_block_till_done()
@@ -463,27 +480,21 @@ async def test_restore_cost(hass: HomeAssistant, caplog, case) -> None:
     if case == "another day":
         initial_datetime = dt.parse_datetime("2022-09-23 04:23:24+01:00")
 
-    stored_state = StoredState(
-        State(
-            "sensor.my_mock_es_cost",
-            "2.33",  # HA restores states as strings
-            attributes={
-                "last_updated_energy": {"2022-09-18 11:10:44-07:00": 4.2},
-                "last_updated": "2022-09-18 11:10:44-07:00",
-                "unit_of_measurement": "NOK",
-            },
-        ),
-        None,
-        "2022-09-18 11:10:44-07:00",
-    )
-
     with freeze_time(initial_datetime) as frozen_datetime:
-        data = await RestoreStateData.async_get_instance(hass)
-        await hass.async_block_till_done()
-        await data.store.async_save([stored_state.as_dict()])
-
-        # Emulate a fresh load
-        hass.data.pop(DATA_RESTORE_STATE_TASK)
+        mock_restore_cache(
+            hass,
+            [
+                State(
+                    "sensor.my_mock_es_cost",
+                    "2.33",  # HA restores states as strings
+                    attributes={
+                        "last_updated_energy": {"2022-09-18 11:10:44-07:00": 4.2},
+                        "last_updated": "2022-09-18 11:10:44-07:00",
+                        "unit_of_measurement": "NOK",
+                    },
+                )
+            ],
+        )
 
         assert await async_setup_component(hass, "sensor", VALID_CONFIG)
         await hass.async_block_till_done()
@@ -536,33 +547,27 @@ async def test_restore_potential(hass: HomeAssistant, caplog, case) -> None:
 
     # now = dt.now()
     # now_str = now.strftime("%Y-%m-%dT%H:%M:%S%z")
-    stored_state = StoredState(
-        State(
-            "sensor.my_mock_es_potential_savings",
-            "3.33",  # HA restores states as strings
-            attributes={
-                "average_cost": 1.13,
-                "maximum_cost": 5.34,
-                "minimum_cost": 0.23,
-                "energy_today": 13.1,
-                "last_updated_energy": {"2022-09-18T11:10:44-07:00": 4.2},
-                "last_updated": dt.parse_datetime("2022-09-18 11:10:44-07:00"),
-                "price": {"2022-09-18T13:00:00-0700": 0.99},
-                "quality": 0.76,
-                "unit_of_measurement": "NOK",
-            },
-        ),
-        None,
-        "2022-09-18 11:10:44-07:00",
-    )
-
     with freeze_time(initial_datetime) as frozen_datetime:
-        data = await RestoreStateData.async_get_instance(hass)
-        await hass.async_block_till_done()
-        await data.store.async_save([stored_state.as_dict()])
-
-        # Emulate a fresh load
-        hass.data.pop(DATA_RESTORE_STATE_TASK)
+        mock_restore_cache(
+            hass,
+            [
+                State(
+                    "sensor.my_mock_es_potential_savings",
+                    "3.33",  # HA restores states as strings
+                    attributes={
+                        "average_cost": 1.13,
+                        "maximum_cost": 5.34,
+                        "minimum_cost": 0.23,
+                        "energy_today": 13.1,
+                        "last_updated_energy": {"2022-09-18T11:10:44-07:00": 4.2},
+                        "last_updated": dt.parse_datetime("2022-09-18 11:10:44-07:00"),
+                        "price": {"2022-09-18T13:00:00-0700": 0.99},
+                        "quality": 0.76,
+                        "unit_of_measurement": "NOK",
+                    },
+                )
+            ],
+        )
 
         assert await async_setup_component(hass, "sensor", VALID_CONFIG)
         await hass.async_block_till_done()
@@ -762,7 +767,7 @@ async def test_quality_energyscore(hass: HomeAssistant) -> None:
             assert state.attributes[QUALITY] == 1
 
 
-async def test_quality_potential_savings(hass: HomeAssistant) -> None:
+async def test_quality_potential_savings(hass: HomeAssistant, cost_state) -> None:
     """Test that the quality attribute is behaving correctly for Potential sensor"""
 
     initial_datetime = dt.parse_datetime("2022-09-18 20:08:44-07:00")
@@ -776,7 +781,7 @@ async def test_quality_potential_savings(hass: HomeAssistant) -> None:
             hass.states.async_set(
                 "sensor.electricity_price", TEST_PARAMS[hour]["price"]
             )
-            hass.states.async_set("sensor.my_mock_es_cost", hour)
+            cost_state.return_value = hour
             async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
             await hass.async_block_till_done()
             state = hass.states.get("sensor.my_mock_es_potential_savings")
@@ -867,12 +872,12 @@ async def test_rolling_hours_default(hass: HomeAssistant, caplog, case) -> None:
 
         if case == "low":
             assert (
-                "value must be at least 2 for dictionary value @ data['rolling_hours']. Got 1"
+                "value must be at least 2 for dictionary value 'rolling_hours', got 1"
                 in caplog.text
             )
         elif case == "high":
             assert (
-                "value must be at most 168 for dictionary value @ data['rolling_hours']. Got 170"
+                "value must be at most 168 for dictionary value 'rolling_hours', got 170"
                 in caplog.text
             )
         elif case == "default":
@@ -896,7 +901,7 @@ async def test_rolling_hours_default(hass: HomeAssistant, caplog, case) -> None:
             assert len(state.attributes[PRICES]) == 24
 
 
-async def test_negative_potential(hass: HomeAssistant) -> None:
+async def test_negative_potential(hass: HomeAssistant, cost_state) -> None:
     """Tests that potential cannot become negative"""
 
     initial_datetime = dt.parse_datetime("2022-09-18 21:08:44+01:00")
@@ -908,14 +913,14 @@ async def test_negative_potential(hass: HomeAssistant) -> None:
         # Setting up a potential that would give negative potential (since cost = 0)
         hass.states.async_set("sensor.energy", 1.2)
         hass.states.async_set("sensor.electricity_price", 0.5)
-        hass.states.async_set("sensor.my_mock_es_cost", 0)
+        cost_state.return_value = 0
         async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
         await hass.async_block_till_done()
 
         frozen_datetime.tick(delta=datetime.timedelta(hours=1))
         hass.states.async_set("sensor.energy", 2.8)
         hass.states.async_set("sensor.electricity_price", 1.0)
-        hass.states.async_set("sensor.my_mock_es_cost", 0)
+        cost_state.return_value = 0
         async_fire_time_changed(hass, dt.now() + SCAN_INTERVAL)
         await hass.async_block_till_done()
 
